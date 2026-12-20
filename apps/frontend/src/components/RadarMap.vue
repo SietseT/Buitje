@@ -3,8 +3,10 @@ import { onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 import * as maplibregl from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 import maplibreWorkerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url";
-import { PLAYBACK_SPEEDS, BASE_PLAYBACK_INTERVAL_MS } from "@/composables/useRadarFrames";
 import type { RadarBounds, RadarFrame } from "@/composables/useRadarFrames";
+import { RadarLayer } from "@/lib/radarLayer";
+import { frameData, loadedTimestamps } from "@/lib/frameBuffer";
+import { parseFrameTimestamp } from "@/lib/time";
 import { geolocateGranted } from "@/composables/useGeolocatePreference";
 import { smoothColorRamp } from "@/composables/useSmoothColorRamp";
 import { showLightning } from "@/composables/useLightningToggle";
@@ -36,7 +38,6 @@ maplibregl.setWorkerUrl(maplibreWorkerUrl);
 const map = shallowRef<maplibregl.Map | null>(null);
 let resizeObserver: ResizeObserver | null = null;
 
-const RADAR_SOURCE_ID = "radar-frame";
 const RADAR_LAYER_ID = "radar-frame-layer";
 const LIGHTNING_SOURCE_ID = "lightning-strikes";
 const LIGHTNING_LAYER_ID = "lightning-strikes-layer";
@@ -114,20 +115,6 @@ function styleUrlFor(value: "light" | "dark"): string {
   return `https://tiles.openfreemap.org/styles/${value === "dark" ? "dark" : "positron"}`;
 }
 
-function coordinatesFromBounds(bounds: RadarBounds): [
-  [number, number],
-  [number, number],
-  [number, number],
-  [number, number],
-] {
-  return [
-    [bounds.west, bounds.north],
-    [bounds.east, bounds.north],
-    [bounds.east, bounds.south],
-    [bounds.west, bounds.south],
-  ];
-}
-
 // The radar overlay only covers the KNMI composite grid (NL + a sliver of
 // BE/DE) - unrestricted, a user can pan/zoom the basemap out to see the
 // whole world or scroll over to Spain, where there's no radar data and the
@@ -144,78 +131,55 @@ function padBounds(bounds: RadarBounds, factor: number): maplibregl.LngLatBounds
   ];
 }
 
-// updateImage() loads its image asynchronously. Scrubbing the timeline
-// fast fires many overlapping updateOverlay() calls, and network/decode
-// responses can resolve out of order - whichever finishes last (in wall
-// clock time, not request order) would otherwise win, sometimes leaving
-// the wrong frame shown once the user stops. Preload with a plain Image()
-// first, guarded by a request id, so only the result of the most
-// recently requested frame is ever applied.
-let overlayRequestId = 0;
+// One instance for the component's lifetime: it survives the theme swap's
+// setStyle (which removes it from the map) and is simply re-added from the
+// style.load handler, re-uploading frames from frameBuffer's CPU copy.
+const radarLayer = new RadarLayer(RADAR_LAYER_ID, frameData, 0.85);
+radarLayer.setSmooth(smoothColorRamp.value);
 
-// The backend caches both a smooth and a hard-banded PNG per frame (see
-// colorize.ts's `smooth` param) - which one to request is a per-user
-// localStorage preference (useSmoothColorRamp), not something the backend
-// can bake into frame.url itself. The query string also gives the two
-// variants distinct cache keys, since /api/frames/<timestamp>.png is
-// served with a 5-minute immutable Cache-Control.
-function frameImageUrl(frame: RadarFrame): string {
-  return `${frame.url}?smooth=${smoothColorRamp.value}`;
-}
-
-function applyOverlay(frame: RadarFrame, bounds: RadarBounds) {
+function addRadarLayer() {
   const m = map.value;
-  if (!m) return;
-
-  const coordinates = coordinatesFromBounds(bounds);
-  const url = frameImageUrl(frame);
-  const existing = m.getSource(RADAR_SOURCE_ID) as maplibregl.ImageSource | undefined;
-
-  if (existing) {
-    existing.updateImage({ url, coordinates });
-    return;
-  }
-
-  m.addSource(RADAR_SOURCE_ID, {
-    type: "image",
-    url,
-    coordinates,
-  });
-  m.addLayer(
-    {
-      id: RADAR_LAYER_ID,
-      type: "raster",
-      source: RADAR_SOURCE_ID,
-      paint: { "raster-opacity": 0.85 },
-    },
-    // Lightning strikes must always render above precipitation. Layer order
-    // otherwise depends on which of updateOverlay()/updateLightning() wins
-    // the race after a style reload (setStyle re-adds both from scratch) -
-    // whichever's addLayer() runs last ends up on top. Explicitly inserting
-    // the radar layer below the lightning layer (when present) makes the
-    // stacking deterministic regardless of that race.
-    m.getLayer(LIGHTNING_LAYER_ID) ? LIGHTNING_LAYER_ID : undefined,
-  );
-}
-
-function updateOverlay() {
-  if (!map.value || !props.frame || !props.bounds) return;
-  const frame = props.frame;
-  const bounds = props.bounds;
-  const requestId = ++overlayRequestId;
-
-  const img = new Image();
-  img.onload = () => {
-    if (requestId === overlayRequestId) applyOverlay(frame, bounds);
-  };
-  img.src = frameImageUrl(frame);
+  if (!m || m.getLayer(RADAR_LAYER_ID)) return;
+  // Lightning strikes must always render above precipitation. Layer order
+  // otherwise depends on which of addRadarLayer()/updateLightning() runs
+  // last after a style reload (setStyle re-adds both from scratch) -
+  // explicitly inserting the radar layer below the lightning layer (when
+  // present) makes the stacking deterministic regardless of that race.
+  m.addLayer(radarLayer, m.getLayer(LIGHTNING_LAYER_ID) ? LIGHTNING_LAYER_ID : undefined);
 }
 
 interface LightningStrike {
   lat: number;
   lon: number;
   timeMs: number;
-  polarity: number | null;
+}
+
+// Each frame shows the strikes of the 5-minute bucket ending at its
+// timestamp (the same window as the radar composite).
+const LIGHTNING_BUCKET_MS = 5 * 60 * 1000;
+const LIGHTNING_REFRESH_MS = 60_000;
+
+// Every strike in the backend's retention window (which matches the radar
+// timeline), fetched in one request and refreshed once a minute - not once
+// per frame. Picking a frame's bucket is then a local filter, so scrubbing
+// and playback cost no requests; the per-frame fetch this replaced fired
+// every 75ms at 2x playback.
+let lightningStrikes: LightningStrike[] = [];
+let lightningRequestId = 0;
+let lightningRefreshTimer: ReturnType<typeof setInterval> | undefined;
+
+async function refreshLightning() {
+  const requestId = ++lightningRequestId;
+  try {
+    const res = await fetch("/api/lightning");
+    if (!res.ok) throw new Error(`status ${res.status}`);
+    const { strikes } = (await res.json()) as { strikes: LightningStrike[] };
+    if (requestId !== lightningRequestId) return; // superseded by a newer request
+    lightningStrikes = strikes;
+    updateLightning();
+  } catch {
+    // Transient failure - left as a no-op; the next refresh tick retries.
+  }
 }
 
 function strikesToGeoJSON(strikes: LightningStrike[]): GeoJSON.FeatureCollection<GeoJSON.Point> {
@@ -262,42 +226,32 @@ function removeLightningLayer() {
   if (m.getSource(LIGHTNING_SOURCE_ID)) m.removeSource(LIGHTNING_SOURCE_ID);
 }
 
-// Lightning strikes are fetched per-frame (bucketed server-side into the
-// same 5-minute window as the radar composite), not on an independent poll
-// timer - this is what keeps the two layers moving together as the
-// Timeline is scrubbed or played back. Guarded by its own request id
-// (separate from overlayRequestId, since the radar PNG and lightning
-// bucket are independent fetches that shouldn't gate each other).
-let lightningRequestId = 0;
+// True between a style's style.load and the next setStyle. Frame changes
+// now call updateLightning() directly (no longer gated on map.loaded()), and
+// addSource/addLayer throw on a style that hasn't finished loading - the
+// style.load handler catches up once it has.
+let styleReady = false;
 
-async function updateLightning() {
-  if (!map.value) return;
+/** Shows the current frame's bucket of the already-fetched strikes. Local only. */
+function updateLightning() {
+  const m = map.value;
+  if (!m || !styleReady) return;
 
   if (!showLightning.value || !props.frame) {
     removeLightningLayer();
     return;
   }
 
-  const frame = props.frame;
-  const requestId = ++lightningRequestId;
-  try {
-    const res = await fetch(`/api/lightning/${frame.timestamp}`);
-    if (!res.ok) throw new Error(`status ${res.status}`);
-    const { strikes } = (await res.json()) as { strikes: LightningStrike[] };
-    if (requestId !== lightningRequestId) return; // superseded by a newer request
-
-    const m = map.value;
-    if (!m) return;
-    const data = strikesToGeoJSON(strikes);
-    const existing = m.getSource(LIGHTNING_SOURCE_ID) as maplibregl.GeoJSONSource | undefined;
-    if (existing) {
-      existing.setData(data);
-    } else {
-      addLightningSource(data);
-    }
-  } catch {
-    // Transient failure - left as a no-op; the next frame change or toggle
-    // flip naturally retries, no dedicated reconnect loop needed here.
+  const endMs = parseFrameTimestamp(props.frame.timestamp).getTime();
+  const startMs = endMs - LIGHTNING_BUCKET_MS;
+  const data = strikesToGeoJSON(
+    lightningStrikes.filter((s) => s.timeMs > startMs && s.timeMs <= endMs),
+  );
+  const existing = m.getSource(LIGHTNING_SOURCE_ID) as maplibregl.GeoJSONSource | undefined;
+  if (existing) {
+    existing.setData(data);
+  } else {
+    addLightningSource(data);
   }
 }
 
@@ -374,9 +328,10 @@ onMounted(() => {
   // the same reason - each swap loads a fresh style with the original,
   // unpatched paint properties.
   map.value.on("style.load", () => {
+    styleReady = true;
     applyLocalLabelLanguage();
     boostDarkCountryBorders();
-    updateOverlay();
+    addRadarLayer();
     updateLightning();
   });
 
@@ -400,7 +355,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
-  clearTimeout(scrubDebounceTimer);
+  clearInterval(lightningRefreshTimer);
   resizeObserver?.disconnect();
   resizeObserver = null;
   registerLocateTrigger(null);
@@ -413,34 +368,43 @@ onUnmounted(() => {
 // something to rely on; a clean reload means the style.load handler above is
 // always the single place that re-adds the radar and lightning layers.
 watch(theme, (value) => {
+  styleReady = false;
   map.value?.setStyle(styleUrlFor(value), { diff: false });
 });
 
-// Scrubbing the timeline can fire many rapid frame changes; overlayRequestId/
-// lightningRequestId already discard stale *results*, but don't stop the
-// requests themselves from firing - a fast drag would otherwise cost one
-// radar PNG fetch and one lightning fetch per frame crossed. A short debounce
-// collapses that into a single pair of requests once the user pauses.
-let scrubDebounceTimer: ReturnType<typeof setTimeout> | undefined;
-// Must stay below the shortest actual playback interval (fastest
-// PLAYBACK_SPEEDS entry) - otherwise autoplay's own frame changes arrive
-// faster than the debounce window, each one clearing the pending timer
-// before it ever fires, and the radar image + lightning layer silently
-// freeze while the timeline scrubber keeps advancing underneath (hit in
-// practice when BASE_PLAYBACK_INTERVAL_MS was halved to 150ms - 2x playback
-// then advanced every 75ms, under the old fixed 80ms debounce). Derived
-// rather than hardcoded so the two constants can't drift out of sync again.
-const FASTEST_PLAYBACK_INTERVAL_MS = BASE_PLAYBACK_INTERVAL_MS / Math.max(...PLAYBACK_SPEEDS);
-const SCRUB_DEBOUNCE_MS = Math.min(80, FASTEST_PLAYBACK_INTERVAL_MS / 2);
-
-watch([() => props.frame, () => props.bounds, smoothColorRamp, showLightning], () => {
-  if (!map.value?.loaded()) return;
-  clearTimeout(scrubDebounceTimer);
-  scrubDebounceTimer = setTimeout(() => {
-    updateOverlay();
+// Both of these are free now - a shader uniform and a local filter - so they
+// run on every frame change, with no debounce. (A scrub debounce used to sit
+// here to collapse the per-frame PNG and lightning fetches; it had to stay
+// faster than the fastest playback speed or playback froze. Nothing is
+// fetched per frame any more, so it's gone.)
+watch(
+  () => props.frame,
+  (frame) => {
+    radarLayer.show(frame?.timestamp ?? null);
     updateLightning();
-  }, SCRUB_DEBOUNCE_MS);
-});
+  },
+  { immediate: true },
+);
+
+// A frame that was requested before its bytes arrived gets drawn as soon as
+// they do; evicted frames get freed on the GPU.
+watch(loadedTimestamps, () => radarLayer.dataChanged());
+
+watch(smoothColorRamp, (smooth) => radarLayer.setSmooth(smooth));
+
+watch(
+  showLightning,
+  (show) => {
+    clearInterval(lightningRefreshTimer);
+    if (show) {
+      refreshLightning();
+      lightningRefreshTimer = setInterval(refreshLightning, LIGHTNING_REFRESH_MS);
+    } else {
+      updateLightning(); // removes the layer
+    }
+  },
+  { immediate: true },
+);
 
 // props.bounds is still null when the map is constructed in onMounted (the
 // bounds fetch hasn't resolved yet), so this can't be passed as a
@@ -448,10 +412,11 @@ watch([() => props.frame, () => props.bounds, smoothColorRamp, showLightning], (
 watch(
   () => props.bounds,
   (bounds) => {
-    if (map.value && bounds) {
-      map.value.setMaxBounds(padBounds(bounds, 0.175));
-    }
+    if (!bounds) return;
+    radarLayer.setGrid(bounds);
+    map.value?.setMaxBounds(padBounds(bounds, 0.175));
   },
+  { immediate: true },
 );
 </script>
 

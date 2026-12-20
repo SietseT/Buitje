@@ -7,9 +7,9 @@ import { rampGradient } from "@/lib/colorRamp";
 const { t } = useI18n();
 
 // Mirrors whichever transition mode the user picked on the map rail
-// (useSmoothColorRamp, the same preference that decides which cached PNG
-// variant RadarMap requests), so the legend always describes the image
-// actually on screen.
+// (useSmoothColorRamp, the same preference that picks the lookup table
+// radarLayer.ts colorizes frames with), so the legend always describes the
+// image actually on screen.
 const gradient = computed(() => rampGradient(smoothColorRamp.value));
 </script>
 

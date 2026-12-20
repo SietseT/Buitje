@@ -1,4 +1,5 @@
 import { ref, computed, onMounted, onUnmounted } from "vue";
+import { loadedTimestamps, syncFrameBuffer } from "@/lib/frameBuffer";
 
 export interface RadarFrame {
   timestamp: string;
@@ -10,6 +11,9 @@ export interface RadarBounds {
   south: number;
   east: number;
   north: number;
+  /** Pixel size of the encoded frames (one byte per pixel). */
+  width: number;
+  height: number;
 }
 
 const POLL_INTERVAL_MS = 60_000;
@@ -19,11 +23,6 @@ const RECONNECT_INTERVAL_MS = 5_000;
 // the underlying interval changes.
 const BASE_PLAYBACK_INTERVAL_MS = 150;
 const PAUSE_AT_END_MS = 2000;
-
-// Exported so RadarMap.vue's scrub debounce can derive a safe window from
-// the fastest actual playback interval instead of hardcoding a value that
-// can silently fall out of sync with this one (see SCRUB_DEBOUNCE_MS there).
-export { BASE_PLAYBACK_INTERVAL_MS };
 
 export const PLAYBACK_SPEEDS = [0.5, 1, 2] as const;
 export type PlaybackSpeed = (typeof PLAYBACK_SPEEDS)[number];
@@ -69,6 +68,7 @@ export function useRadarFrames() {
       const hadNoFrames = frames.value.length === 0;
       const wasAtLatest = isLatest.value || hadNoFrames;
       frames.value = next;
+      syncFrameBuffer(next);
       if (wasAtLatest) {
         selectedIndex.value = frames.value.length - 1;
       } else {
@@ -100,11 +100,23 @@ export function useRadarFrames() {
   // last frame on its own. A manual play/pause (or speed change) always
   // resumes at normal speed, even if parked on the last frame - it
   // shouldn't re-apply a pause the user just took control past.
+  //
+  // Playback never advances onto a frame whose bytes haven't arrived yet
+  // (frameBuffer.ts): it holds the current frame and checks again next tick.
+  // Skipping ahead instead is exactly the bug this replaced - frames that
+  // were slow to load were silently never shown. In practice this only
+  // waits during the initial load; after that every frame is resident.
   function scheduleNextFrame(allowEndPause: boolean) {
     const atLastFrame = selectedIndex.value === frames.value.length - 1;
     const delay = atLastFrame && allowEndPause ? PAUSE_AT_END_MS : BASE_PLAYBACK_INTERVAL_MS / speed.value;
     playbackTimer = setTimeout(() => {
-      selectedIndex.value = (selectedIndex.value + 1) % frames.value.length;
+      const nextIndex = (selectedIndex.value + 1) % frames.value.length;
+      const nextFrame = frames.value[nextIndex];
+      if (nextFrame && !loadedTimestamps.value.has(nextFrame.timestamp)) {
+        scheduleNextFrame(false);
+        return;
+      }
+      selectedIndex.value = nextIndex;
       scheduleNextFrame(true);
     }, delay);
   }

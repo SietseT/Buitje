@@ -7,18 +7,19 @@ const BOUNDS_FILE = path.join(config.paths.dataDir, "bounds.json");
 
 export interface StoredFrame {
   timestamp: string;
-  pngSmooth: Buffer;
-  pngHard: Buffer;
+  /**
+   * The frame's 1-byte-per-pixel encoding (knmi/encodeFrame.ts), already
+   * gzipped - compressed once at write time so the route can serve it as-is
+   * with Content-Encoding: gzip instead of recompressing on every request.
+   */
+  data: Buffer;
 }
 
 export interface FrameStore {
   put(frame: StoredFrame): Promise<void>;
-  // Variant-scoped so callers (the PNG route) don't pay for reading the
-  // color-ramp variant they didn't ask for - see diskFrameStore.ts.
-  get(timestamp: string, variant: "smooth" | "hard"): Promise<Buffer | undefined>;
+  get(timestamp: string): Promise<Buffer | undefined>;
   has(timestamp: string): boolean;
   list(): { timestamp: string }[];
-  latest(): Promise<StoredFrame | undefined>;
 }
 
 /**
@@ -27,20 +28,16 @@ export interface FrameStore {
  * couple of hours of history without touching callers.
  */
 export function createInMemoryFrameStore(maxFrames: number): FrameStore {
-  const frames = new Map<string, StoredFrame>();
+  const frames = new Map<string, Buffer>();
 
   return {
     async put(frame) {
-      frames.set(frame.timestamp, frame);
-      if (frames.size > maxFrames) {
-        const oldestKey = frames.keys().next().value;
-        if (oldestKey !== undefined) frames.delete(oldestKey);
-      }
+      frames.set(frame.timestamp, frame.data);
+      const sorted = Array.from(frames.keys()).sort();
+      while (sorted.length > maxFrames) frames.delete(sorted.shift()!);
     },
-    async get(timestamp, variant) {
-      const frame = frames.get(timestamp);
-      if (!frame) return undefined;
-      return variant === "hard" ? frame.pngHard : frame.pngSmooth;
+    async get(timestamp) {
+      return frames.get(timestamp);
     },
     has(timestamp) {
       return frames.has(timestamp);
@@ -50,20 +47,23 @@ export function createInMemoryFrameStore(maxFrames: number): FrameStore {
         .sort()
         .map((timestamp) => ({ timestamp }));
     },
-    async latest() {
-      const keys = Array.from(frames.keys()).sort();
-      const lastKey = keys[keys.length - 1];
-      return lastKey ? frames.get(lastKey) : undefined;
-    },
   };
 }
 
 export let gridBounds: Bounds | null = null;
 
-export function setGridBounds(bounds: Bounds): void {
+/**
+ * Pixel dimensions of the encoded frames. The frontend needs them to
+ * allocate its GPU texture before any frame arrives, and a raw byte frame
+ * (unlike the PNGs it replaced) carries no header saying how wide it is.
+ */
+export let gridSize: { width: number; height: number } | null = null;
+
+export function setGrid(bounds: Bounds, size: { width: number; height: number }): void {
   gridBounds = bounds;
+  gridSize = size;
   mkdirSync(config.paths.dataDir, { recursive: true });
-  writeFileSync(BOUNDS_FILE, JSON.stringify(bounds));
+  writeFileSync(BOUNDS_FILE, JSON.stringify({ ...bounds, ...size }));
 }
 
 /**
@@ -74,7 +74,11 @@ export function setGridBounds(bounds: Bounds): void {
  */
 export function loadGridBounds(): void {
   try {
-    gridBounds = JSON.parse(readFileSync(BOUNDS_FILE, "utf-8"));
+    const { west, south, east, north, width, height } = JSON.parse(readFileSync(BOUNDS_FILE, "utf-8"));
+    gridBounds = { west, south, east, north };
+    // Absent in a bounds.json written before frames were byte-encoded; the
+    // next processed frame fills it in.
+    gridSize = width && height ? { width, height } : null;
   } catch {
     // no persisted bounds yet
   }

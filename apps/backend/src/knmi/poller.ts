@@ -1,11 +1,12 @@
 import { mkdir, writeFile, rm } from "node:fs/promises";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
 import { config } from "../config.js";
 import { fetchRecentFilenames, downloadFile } from "./client.js";
 import { extractTimestampFromFilename, parseRadarFile } from "./parseRadar.js";
 import { getRemapGrid } from "./reproject.js";
-import { colorizeFrame } from "./colorize.js";
-import { setGridBounds, type FrameStore } from "../cache/frameStore.js";
+import { encodeFrame } from "./encodeFrame.js";
+import { setGrid, type FrameStore } from "../cache/frameStore.js";
 
 async function processFile(store: FrameStore, filename: string): Promise<void> {
   const buffer = await downloadFile(filename);
@@ -16,14 +17,13 @@ async function processFile(store: FrameStore, filename: string): Promise<void> {
   try {
     const frame = await parseRadarFile(tmpPath, filename);
     const remap = getRemapGrid(frame.geometry);
-    setGridBounds(remap.bounds);
-    const pngSmooth = colorizeFrame(frame.pixels, frame.calibration, remap, undefined, true);
-    const pngHard = colorizeFrame(frame.pixels, frame.calibration, remap, undefined, false);
+    setGrid(remap.bounds, { width: remap.width, height: remap.height });
+    // Compressed once here rather than per request: the route serves these
+    // bytes as-is with Content-Encoding: gzip.
+    const data = gzipSync(encodeFrame(frame.pixels, frame.calibration, remap), { level: 9 });
 
-    await store.put({ timestamp: frame.timestamp, pngSmooth, pngHard });
-    console.log(
-      `[poller] processed ${filename} (${pngSmooth.length + pngHard.length} bytes)`,
-    );
+    await store.put({ timestamp: frame.timestamp, data });
+    console.log(`[poller] processed ${filename} (${data.length} bytes gzipped)`);
   } finally {
     await rm(tmpPath, { force: true });
   }
