@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
-import maplibregl from "maplibre-gl";
+import * as maplibregl from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
+import maplibreWorkerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url";
 import { PLAYBACK_SPEEDS, BASE_PLAYBACK_INTERVAL_MS } from "@/composables/useRadarFrames";
 import type { RadarBounds, RadarFrame } from "@/composables/useRadarFrames";
 import { geolocateGranted } from "@/composables/useGeolocatePreference";
@@ -22,6 +23,16 @@ const props = defineProps<{
 }>();
 
 const mapContainer = ref<HTMLDivElement | null>(null);
+// maplibre-gl 6 ships its web worker as a separate file and, by default,
+// looks for it next to its own module (import.meta.url). Vite pre-bundles
+// maplibre into node_modules/.vite/deps in dev and inlines it into
+// assets/index-*.js in production - the worker file is in neither place, so
+// the worker 404s and the map never initializes (no basemap, and the radar
+// overlay never updates while the timeline keeps playing). The ?url import
+// makes Vite serve/emit the worker itself; this must run before the first
+// new maplibregl.Map().
+maplibregl.setWorkerUrl(maplibreWorkerUrl);
+
 const map = shallowRef<maplibregl.Map | null>(null);
 let resizeObserver: ResizeObserver | null = null;
 
@@ -64,7 +75,8 @@ function applyLocalLabelLanguage() {
   if (!m) return;
   for (const layer of m.getStyle().layers) {
     if (layer.type === "symbol" && layer.layout && "text-field" in layer.layout) {
-      m.setLayoutProperty(layer.id, "text-field", withLocalNames(layer.layout["text-field"]));
+      const textField = layer.layout["text-field"];
+      m.setLayoutProperty(layer.id, "text-field", withLocalNames(textField) as typeof textField);
     }
   }
 }
@@ -335,11 +347,14 @@ onMounted(() => {
     locating.value = false;
     locationFailed.value = false;
   });
-  geolocateControl.on("error", (error: GeolocationPositionError) => {
+  geolocateControl.on("error", (error) => {
     // Only an explicit permission denial should un-remember a prior grant -
     // a transient POSITION_UNAVAILABLE/TIMEOUT (e.g. momentarily no GPS fix)
-    // shouldn't force the user to re-click next time.
-    if (error.code === error.PERMISSION_DENIED) {
+    // shouldn't force the user to re-click next time. Since maplibre-gl 6
+    // this is a GeolocateErrorEvent carrying only {code, message}, not the
+    // native GeolocationPositionError - so the PERMISSION_DENIED constant
+    // must come from the global, not from the event (it'd be undefined).
+    if (error.code === GeolocationPositionError.PERMISSION_DENIED) {
       geolocateGranted.value = false;
     }
     // useUserLocation is the single place that reports this now; the app

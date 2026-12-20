@@ -10,7 +10,7 @@
     "build": "bun --filter frontend build && bun --filter backend build"
   },
   "devDependencies": {
-    "concurrently": "^10.0.5"
+    "concurrently": "^10.1.0"
   },
   "workspaces": ["apps/*"]
 }

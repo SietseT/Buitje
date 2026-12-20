@@ -54,7 +54,15 @@
       "Bash(awk -F: '{print $1}')",
       "Bash(awk 'NR>1{if\\($1==prev+1\\) print prev\",\"$1} {prev=$1}')",
       "Bash(pkill -f \"bun --watch\")",
-      "Bash(pkill -f \"bun --filter\")"
+      "Bash(pkill -f \"bun --filter\")",
+      "Bash(curl -s -o /dev/null -w \"%{http_code} %{content_type} %{size_download} bytes\\\\n\" \"http://localhost:3098/api/frames/202609081555.png?smooth=true\")",
+      "Bash(curl -s -o /dev/null -w \"%{http_code}\\\\n\" \"http://localhost:3098/api/lightning/202609081555\")",
+      "Bash(curl -s http://localhost:3098/api/meta)",
+      "Bash(curl -s -o /dev/null -w \"%{http_code}\\\\n\" http://localhost:3097/api/frames/bounds)",
+      "Bash(docker volume *)",
+      "Bash(git add *)",
+      "Bash(git commit -m ' *)",
+      "Bash(git push *)"
     ]
   }
 }
